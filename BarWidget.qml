@@ -29,7 +29,7 @@ BarWidget {
   property bool appMenuOpen: false
   property var activeAppItem: null
   property Item activeAppAnchor: null
-  // "<group>:<id>" of the tile a dragged tile would land on.
+  // Key of the tile a dragged tile would land on.
   property string dropTargetKey: ""
   property bool dragOutside: false
   property string draggingGroup: ""
@@ -49,11 +49,17 @@ BarWidget {
   readonly property int cardPadding: Style.space(12)
   function cellsWidth(cells) { return cells * tileSize + (cells - 1) * gap }
 
-  // Every tile, widgets first and then apps, laid out as one run so no group
-  // starts a row of its own.
-  readonly property var tileRects: layoutTiles(
-    widgetSlots.map(function(s) { return spanCells(slotAlive(s) ? s.implicitWidth : 0) })
-      .concat(appItems.map(function() { return 1 })))
+  // Every tile's place in the grid, by key. Widgets and apps are laid out as
+  // one run, in the saved order.
+  readonly property var tileRects: {
+    var spans = {}
+    for (var i = 0; i < widgetSlots.length; i++)
+      spans[widgetKeys[i]] = spanCells(slotAlive(widgetSlots[i]) ? widgetSlots[i].implicitWidth : 0)
+    var laid = layoutTiles(shownKeys.map(function(k) { return spans[k] || 1 }))
+    var byKey = {}
+    for (var j = 0; j < shownKeys.length; j++) byKey[shownKeys[j]] = laid.rects[j]
+    return { rects: byKey, width: laid.width, height: laid.height }
+  }
 
   // Splits the tiles, in order, into as few rows as fit in `columns` cells,
   // with the rows as even as possible. The widest row sets the card's width
@@ -100,8 +106,8 @@ BarWidget {
              height: bounds.length > 0 ? cellsWidth(bounds.length) : 0 }
   }
 
-  function tileRect(i) {
-    return tileRects.rects[i] || { x: 0, y: 0, width: tileSize }
+  function tileRect(key) {
+    return tileRects.rects[key] || { x: 0, y: 0, width: tileSize }
   }
 
   readonly property bool gridEmpty: widgetSlots.length === 0 && appItems.length === 0
@@ -200,25 +206,67 @@ BarWidget {
 
   readonly property var appItems: {
     var values = SystemTray.items.values
-    var order = appOrder
     var rows = []
     for (var i = 0; i < values.length; i++) {
       var item = values[i]
       if (!item || item.status === Status.Passive) continue
       if (ownedByOmarchy(item)) continue
       if (hiddenApps.indexOf(String(item.id || "")) !== -1) continue
-      var rank = order.indexOf(String(item.id || ""))
-      rows.push({ item: item, rank: rank === -1 ? 100000 + i : rank })
+      rows.push(item)
     }
-    rows.sort(function(a, b) { return a.rank - b.rank })
-    return rows.map(function(r) { return r.item })
+    return rows
+  }
+
+  // -------------------------------------------------------------- order --
+  // Tiles are ordered by key: "widget:<id>" or "app:<id>". The saved list
+  // keeps the keys of apps that aren't running, so they return to their place.
+
+  // Ids can repeat (some apps share a generic one); repeats get a number.
+  function tileKeys(group, ids) {
+    var seen = {}
+    return ids.map(function(id) {
+      var key = group + ":" + id
+      seen[key] = (seen[key] || 0) + 1
+      return seen[key] > 1 ? key + "#" + seen[key] : key
+    })
+  }
+
+  readonly property var widgetKeys: tileKeys("widget", widgetSlots.map(function(s) { return slotAlive(s) ? slotId(s) : "" }))
+  readonly property var appKeys: tileKeys("app", appItems.map(function(it) { return String(it.id || "") }))
+
+  // Until a tile is dragged there is no `order`: widgets come first, in the
+  // bar's order, then apps in the order saved by earlier versions.
+  readonly property var savedOrder: settings && Array.isArray(settings.order)
+    ? settings.order
+    : tileKeys("widget", trayIds).concat(tileKeys("app", appOrder))
+
+  readonly property var shownKeys: sortKeys(widgetKeys.concat(appKeys), savedOrder)
+
+  // Keys missing from the saved order go last, as they came.
+  function sortKeys(keys, order) {
+    var known = keys.filter(function(k) { return order.indexOf(k) !== -1 })
+    known.sort(function(a, b) { return order.indexOf(a) - order.indexOf(b) })
+    return known.concat(keys.filter(function(k) { return order.indexOf(k) === -1 }))
+  }
+
+  // The order after dropping `key` on `targetKey`: it takes the target's
+  // place, and the tiles between the two shift over.
+  function movedOrder(order, shown, key, targetKey) {
+    var next = order.concat(shown.filter(function(k) { return order.indexOf(k) === -1 }))
+    var forward = shown.indexOf(key) < shown.indexOf(targetKey)
+    next.splice(next.indexOf(key), 1)
+    next.splice(next.indexOf(targetKey) + (forward ? 1 : 0), 0, key)
+    return next
   }
 
   function persistSettings(patch) {
     var next = {}
     var current = settings || {}
     for (var k in current) if (k !== "id") next[k] = current[k]
-    for (var p in patch) next[p] = patch[p]
+    for (var p in patch) {
+      if (patch[p] === undefined) delete next[p]
+      else next[p] = patch[p]
+    }
     if (bar && bar.shell && typeof bar.shell.updateEntryInline === "function")
       bar.shell.updateEntryInline(moduleName, next)
   }
@@ -473,11 +521,11 @@ BarWidget {
 
   // --------------------------------------------------------- tile drag --
 
-  function tileAt(group, scenePos, except) {
+  function tileAt(scenePos, except) {
     var kids = tileArea.children
     for (var i = 0; i < kids.length; i++) {
       var k = kids[i]
-      if (!k || k === except || !("tileIndex" in k) || k.group !== group) continue
+      if (!k || k === except || !("tileKey" in k)) continue
       var q = k.mapFromItem(null, scenePos.x, scenePos.y)
       if (q.x >= 0 && q.y >= 0 && q.x <= k.width && q.y <= k.height) return k
     }
@@ -493,38 +541,31 @@ BarWidget {
     draggingGroup = tile.group
     var inside = pointInCard(scenePos)
     dragOutside = !inside && tile.group === "widget"
-    var target = inside ? tileAt(tile.group, scenePos, tile) : null
-    dropTargetKey = target ? target.group + ":" + target.itemId : ""
+    var target = inside ? tileAt(scenePos, tile) : null
+    dropTargetKey = target ? target.tileKey : ""
   }
 
   function dropTile(tile, scenePos) {
     var inside = pointInCard(scenePos)
-    var target = inside ? tileAt(tile.group, scenePos, tile) : null
+    var target = inside ? tileAt(scenePos, tile) : null
     dropTargetKey = ""
     dragOutside = false
     draggingGroup = ""
 
-    if (tile.group === "widget") {
-      if (!inside) {
-        // Back onto the bar, beside the tray.
-        run(["omarchy", "bar", "move", tile.itemId, "--before", root.moduleName])
-        return
-      }
-      if (!target || target.itemId === tile.itemId) return
-      var to = trayIds.indexOf(target.itemId)
-      if (to < 0) return
-      run(["omarchy", "bar", "move", tile.itemId, "--section", "tray", "--index", String(to)])
+    if (tile.group === "widget" && !inside) {
+      // Back onto the bar, beside the tray.
+      run(["omarchy", "bar", "move", tile.itemId, "--before", root.moduleName])
       return
     }
-
     if (!target) return
-    var ids = appItems.map(function(it) { return String(it.id || "") })
-    var from = ids.indexOf(tile.itemId)
-    var at = ids.indexOf(target.itemId)
-    if (from < 0 || at < 0 || from === at) return
-    ids.splice(from, 1)
-    ids.splice(at, 0, tile.itemId)
-    persistSettings({ appOrder: ids })
+
+    // Widgets that have left the tray drop out of the list here.
+    var inTray = tileKeys("widget", trayIds)
+    var order = savedOrder.filter(function(k) {
+      return String(k).indexOf("widget:") !== 0 || inTray.indexOf(k) !== -1
+    })
+    // `order` takes over from the apps-only `appOrder` of earlier versions.
+    persistSettings({ order: movedOrder(order, shownKeys, tile.tileKey, target.tileKey), appOrder: undefined })
   }
 
   // ------------------------------------------------------- bar surface --
@@ -748,8 +789,7 @@ BarWidget {
               required property int index
               group: "widget"
               itemId: root.slotAlive(modelData) ? root.slotId(modelData) : ""
-              tileIndex: index
-              rect: root.tileRect(index)
+              tileKey: root.widgetKeys[index] || ""
 
               Item {
                 id: slotHolder
@@ -770,8 +810,7 @@ BarWidget {
               required property int index
               group: "app"
               itemId: String(modelData.id || "")
-              tileIndex: index
-              rect: root.tileRect(root.widgetSlots.length + index)
+              tileKey: root.appKeys[index] || ""
 
               TrayIcon {
                 anchors.centerIn: parent
@@ -1114,13 +1153,13 @@ BarWidget {
 
     property string group: "app"
     property string itemId: ""
-    property int tileIndex: 0
+    property string tileKey: ""
     property point lastScene: Qt.point(0, 0)
     readonly property bool dragging: tileDrag.active
-    readonly property bool isDropTarget: root.dropTargetKey !== "" && root.dropTargetKey === group + ":" + itemId
+    readonly property bool isDropTarget: root.dropTargetKey !== "" && root.dropTargetKey === tileKey
     default property alias content: tileContent.data
 
-    property var rect: ({ x: 0, y: 0, width: root.tileSize })
+    readonly property var rect: root.tileRect(tileKey)
 
     x: rect.x
     y: rect.y
