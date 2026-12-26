@@ -47,22 +47,67 @@ BarWidget {
   readonly property int tileSize: Math.max(32, Number(setting("tileSize", 46)) || 46)
   readonly property int gap: Style.space(6)
   readonly property int cardPadding: Style.space(12)
-  readonly property int gridWidth: columns * tileSize + (columns - 1) * gap
-  // The card is only as wide as its widest row: a few tiles make a small
-  // card, and rows wrap once they reach `columns` cells.
-  function rowWidth(widths) {
-    var total = 0
-    for (var i = 0; i < widths.length; i++) total += (total > 0 ? gap : 0) + widths[i]
-    return Math.min(total, gridWidth)
+  function cellsWidth(cells) { return cells * tileSize + (cells - 1) * gap }
+
+  // Every tile, widgets first and then apps, laid out as one run so no group
+  // starts a row of its own.
+  readonly property var tileRects: layoutTiles(
+    widgetSlots.map(function(s) { return spanCells(slotAlive(s) ? s.implicitWidth : 0) })
+      .concat(appItems.map(function() { return 1 })))
+
+  // Splits the tiles, in order, into as few rows as fit in `columns` cells,
+  // with the rows as even as possible. The widest row sets the card's width
+  // and the others stretch their tiles to it, so no row ends in a gap.
+  function layoutTiles(spans) {
+    var n = spans.length
+    // best[i]: cheapest way to lay out tiles i.. as { rows, cost, next }.
+    var best = []
+    best[n] = { rows: 0, cost: 0, next: n }
+    for (var i = n - 1; i >= 0; i--) {
+      var cells = 0
+      for (var j = i; j < n; j++) {
+        cells += spans[j]
+        if (cells > columns) break
+        var rest = best[j + 1]
+        var rows = rest.rows + 1
+        var cost = rest.cost + cells * cells
+        if (!best[i] || rows < best[i].rows || (rows === best[i].rows && cost < best[i].cost))
+          best[i] = { rows: rows, cost: cost, next: j + 1 }
+      }
+    }
+
+    var bounds = []
+    var widest = 0
+    for (var at = 0; at < n; at = best[at].next) {
+      var sum = 0
+      for (var k = at; k < best[at].next; k++) sum += spans[k]
+      bounds.push({ from: at, to: best[at].next, cells: sum })
+      widest = Math.max(widest, sum)
+    }
+
+    var rects = []
+    for (var b = 0; b < bounds.length; b++) {
+      var row = bounds[b]
+      var scale = (cellsWidth(widest) + gap) / row.cells
+      var used = 0
+      for (var t = row.from; t < row.to; t++) {
+        var left = Math.round(used * scale)
+        used += spans[t]
+        rects.push({ x: left, y: b * (tileSize + gap), width: Math.round(used * scale) - gap - left })
+      }
+    }
+    return { rects: rects, width: widest > 0 ? cellsWidth(widest) : 0,
+             height: bounds.length > 0 ? cellsWidth(bounds.length) : 0 }
   }
-  readonly property real widgetRowWidth: rowWidth(widgetSlots.map(function(s) {
-    return spanWidth(slotAlive(s) ? s.implicitWidth : 0)
-  }))
-  readonly property real appRowWidth: rowWidth(appItems.map(function() { return tileSize }))
+
+  function tileRect(i) {
+    return tileRects.rects[i] || { x: 0, y: 0, width: tileSize }
+  }
+
   readonly property bool gridEmpty: widgetSlots.length === 0 && appItems.length === 0
   readonly property real contentWidth: gridEmpty
-    ? Math.min(gridWidth, Style.space(220))
-    : Math.max(tileSize, widgetRowWidth, appRowWidth)
+    ? Math.min(cellsWidth(columns), Style.space(220))
+    : tileRects.width
 
   // A panel opened by a widget in the tray section. The card steps aside for
   // it, but its window stays mapped: the panel may hang off a tile in it.
@@ -266,11 +311,10 @@ BarWidget {
     }
   }
 
-  // Width of a tile holding something `w` wide: whole grid cells.
-  function spanWidth(w) {
+  // Whole grid cells needed by a tile holding something `w` wide.
+  function spanCells(w) {
     var cells = Math.ceil((w + Style.space(12) + gap) / (tileSize + gap))
-    cells = Math.max(1, Math.min(columns, cells))
-    return cells * tileSize + (cells - 1) * gap
+    return Math.max(1, Math.min(columns, cells))
   }
 
   // Deferred through timers rather than Qt.callLater, so nothing runs
@@ -430,11 +474,10 @@ BarWidget {
   // --------------------------------------------------------- tile drag --
 
   function tileAt(group, scenePos, except) {
-    var container = group === "widget" ? widgetFlow : appFlow
-    var kids = container.children
+    var kids = tileArea.children
     for (var i = 0; i < kids.length; i++) {
       var k = kids[i]
-      if (!k || k === except || !("tileIndex" in k)) continue
+      if (!k || k === except || !("tileIndex" in k) || k.group !== group) continue
       var q = k.mapFromItem(null, scenePos.x, scenePos.y)
       if (q.x >= 0 && q.y >= 0 && q.x <= k.width && q.y <= k.height) return k
     }
@@ -690,11 +733,11 @@ BarWidget {
         width: root.contentWidth
         spacing: root.gap
 
-        Flow {
-          id: widgetFlow
+        Item {
+          id: tileArea
           width: parent.width
-          spacing: root.gap
-          visible: root.widgetSlots.length > 0
+          height: root.tileRects.height
+          visible: !root.gridEmpty
 
           Repeater {
             model: root.widgetSlots
@@ -706,7 +749,7 @@ BarWidget {
               group: "widget"
               itemId: root.slotAlive(modelData) ? root.slotId(modelData) : ""
               tileIndex: index
-              width: root.spanWidth(root.slotAlive(modelData) ? modelData.implicitWidth : 0)
+              rect: root.tileRect(index)
 
               Item {
                 id: slotHolder
@@ -717,13 +760,6 @@ BarWidget {
               Component.onCompleted: root.mountSlot(modelData, slotHolder)
             }
           }
-        }
-
-        Flow {
-          id: appFlow
-          width: parent.width
-          spacing: root.gap
-          visible: root.appItems.length > 0
 
           Repeater {
             model: root.appItems
@@ -735,6 +771,7 @@ BarWidget {
               group: "app"
               itemId: String(modelData.id || "")
               tileIndex: index
+              rect: root.tileRect(root.widgetSlots.length + index)
 
               TrayIcon {
                 anchors.centerIn: parent
@@ -767,7 +804,7 @@ BarWidget {
         Column {
           width: parent.width
           spacing: Style.space(6)
-          visible: root.widgetSlots.length === 0 && root.appItems.length === 0
+          visible: root.gridEmpty
 
           Text {
             width: parent.width
@@ -1083,7 +1120,11 @@ BarWidget {
     readonly property bool isDropTarget: root.dropTargetKey !== "" && root.dropTargetKey === group + ":" + itemId
     default property alias content: tileContent.data
 
-    width: root.tileSize
+    property var rect: ({ x: 0, y: 0, width: root.tileSize })
+
+    x: rect.x
+    y: rect.y
+    width: rect.width
     height: root.tileSize
     z: dragging ? 100 : 0
 
